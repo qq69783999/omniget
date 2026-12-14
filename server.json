@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.tonhowtf/omniget",
   "title": "OmniGet",
-  "description": "Queue, track and diagnose media downloads (yt-dlp sites, torrents) in the OmniGet app",
-  "version": "0.10.1",
+  "description": "Desktop toolbox for coding agents: downloads, files, pages, ports, chats and cleanup, in OmniGet",
+  "version": "1.0.4",
   "websiteUrl": "https://getomniget.com",
   "repository": {
     "url": "https://github.com/tonhowtf/omniget",
@@ -12,15 +12,14 @@
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/tonhowtf/omniget/releases/download/v0.10.1/omniget-mcp.mcpb",
-      "fileSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "identifier": "https://github.com/tonhowtf/omniget/releases/download/v1.0.4/omniget-mcp.mcpb",
       "transport": {
         "type": "stdio"
       },
       "environmentVariables": [
         {
           "name": "OMNIGET_MCP_TOKEN",
-          "description": "Token from OmniGet → LLM → MCP → Your endpoint. Without it the server starts and lists its tools, but tool calls return TOKEN_MISSING.",
+          "description": "Token of a connection created in OmniGet under Settings → AI & agents → Connect to other apps → More options. Tool calls return TOKEN_MISSING until it is set.",
           "isRequired": false,
           "isSecret": true
         },

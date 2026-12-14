@@ -16,7 +16,6 @@ fn build_anonymous_client(user_agent: Option<String>) -> Result<ApiClient, Strin
     if let Some(ua) = user_agent.filter(|s| !s.is_empty()) {
         client = client.with_user_agent(ua);
     }
-    let _ = omniget_core::platforms::bilibili::cookie::ensure_fresh();
     client = client.with_anonymous_cookies();
     Ok(client)
 }
@@ -29,7 +28,7 @@ pub struct BilibiliWebviewLoginResult {
     pub is_vip: bool,
 }
 
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub async fn bilibili_webview_login(
     app: tauri::AppHandle,
 ) -> Result<BilibiliWebviewLoginResult, String> {
@@ -88,7 +87,7 @@ pub async fn bilibili_webview_login(
     })
 }
 
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub async fn bilibili_qr_generate(user_agent: Option<String>) -> Result<qr::QrSession, String> {
     let _ = omniget_core::platforms::bilibili::cookie::ensure_fresh().await;
     let client = build_anonymous_client(user_agent)?;
@@ -97,7 +96,7 @@ pub async fn bilibili_qr_generate(user_agent: Option<String>) -> Result<qr::QrSe
         .map_err(|e| e.i18n_key().to_string())
 }
 
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub async fn bilibili_qr_poll(
     qrcode_key: String,
     user_agent: Option<String>,
@@ -137,7 +136,7 @@ pub struct BilibiliPreviewSummary {
     pub premium_required: bool,
 }
 
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub async fn bilibili_preview_info(
     url: String,
     slug: Option<String>,
@@ -273,7 +272,7 @@ async fn run_import(slug: String, kind: UrlKind) -> Result<BilibiliImportResult,
     })
 }
 
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub async fn bilibili_import_watch_later(
     slug: Option<String>,
 ) -> Result<BilibiliImportResult, String> {
@@ -282,7 +281,7 @@ pub async fn bilibili_import_watch_later(
     run_import(slug, UrlKind::WatchLater).await
 }
 
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub async fn bilibili_import_history(slug: Option<String>) -> Result<BilibiliImportResult, String> {
     let slug =
         resolve_account_slug(slug).ok_or_else(|| "errors.bilibili.not_logged_in".to_string())?;

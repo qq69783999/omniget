@@ -1,18 +1,19 @@
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { goto } from "$app/navigation";
 import { get } from "svelte/store";
 import { t } from "$lib/i18n";
 import {
   syncQueueState,
   upsertGenericProgress,
 } from "./download-store.svelte";
-import { showToast } from "./toast-store.svelte";
+import { showToast, type ToastAction } from "./toast-store.svelte";
 import { setMediaPreview } from "./media-preview-store.svelte";
 import { addLog } from "./debug-store.svelte";
 import { recordDownloadComplete } from "./download-stats.svelte";
+import { playDownloadCompleteSound } from "$lib/download-sound";
 import { rpcSyncIdleStats } from "$lib/rpc";
 
-// Best-effort OS notification so completions reach the user when the window is
-// in the background (parity with the in-app toast and the channel feature).
 async function notifyComplete(title: string) {
   try {
     const n = await import("@tauri-apps/plugin-notification");
@@ -23,11 +24,11 @@ async function notifyComplete(title: string) {
     if (granted) {
       const tr = get(t);
       n.sendNotification({
-        title: tr("toast.download_complete", { name: title }) as string,
+        title: tr("toast.download_complete_title") as string,
+        body: tr("toast.download_complete", { name: title }) as string,
       });
     }
   } catch {
-    // notifications are optional; never block completion handling
   }
 }
 
@@ -52,7 +53,6 @@ type QueueItemProgressPayload = {
   id: number;
   title: string;
   platform: string;
-  /** `null` when the engine does not know the total. */
   percent: number | null;
   speed_bytes_per_sec: number;
   downloaded_bytes: number;
@@ -63,12 +63,15 @@ type QueueItemProgressPayload = {
   fragment_index?: number | null;
   fragment_count?: number | null;
   planned_formats?: string[] | null;
+  peers?: number | null;
+  segments?: import("./download-store.svelte").SegmentProgress[] | null;
 };
 
 const loggedQueueTerminal = new Set<number>();
 const queueToastEligibleIds = new Set<number>();
 const seenGenericIds = new Set<number>();
 let queueStateInitialized = false;
+export const queueDataReady = () => queueStateInitialized;
 
 let throttleTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingPayload: QueueItemInfo[] | null = null;
@@ -90,22 +93,31 @@ function throttledSyncQueueState(payload: QueueItemInfo[]) {
 }
 
 export async function initDownloadListener(): Promise<() => void> {
+  const seedInitialQueue = (items: QueueItemInfo[]) => {
+    for (const item of items) {
+      if (item.status.type === "Complete" || item.status.type === "Error") {
+        loggedQueueTerminal.add(item.id);
+      } else {
+        queueToastEligibleIds.add(item.id);
+      }
+    }
+    queueStateInitialized = true;
+  };
+
   const unlistenQueueState = await listen<QueueItemInfo[]>(
     "queue-state-update",
     (event) => {
       const payload = event.payload;
       if (!queueStateInitialized) {
-        for (const item of payload) {
-          if (item.status.type === "Complete" || item.status.type === "Error") {
-            loggedQueueTerminal.add(item.id);
-          } else {
-            queueToastEligibleIds.add(item.id);
-          }
-        }
-        queueStateInitialized = true;
+        seedInitialQueue(payload);
         throttledSyncQueueState(payload);
         return;
       }
+
+      const activeIds = new Set(payload.map((i) => i.id));
+      for (const id of loggedQueueTerminal) if (!activeIds.has(id)) loggedQueueTerminal.delete(id);
+      for (const id of queueToastEligibleIds) if (!activeIds.has(id)) queueToastEligibleIds.delete(id);
+      for (const id of seenGenericIds) if (!activeIds.has(id)) seenGenericIds.delete(id);
 
       for (const item of payload) {
         if (item.status.type !== "Complete" && item.status.type !== "Error") {
@@ -124,12 +136,53 @@ export async function initDownloadListener(): Promise<() => void> {
             ? item.status.data
             : (item.status.data as { message?: string } | undefined)?.message;
           addLog("error", "download", `Download error: ${item.title}`, errMsg ?? undefined);
+          const tr = get(t);
+          const itemId = item.id;
+          showToast("error", item.title || item.url, {
+            title: tr("toast.download_error_title") as string,
+            thumbnail: item.thumbnail_url,
+            actions: [
+              {
+                label: tr("downloads.retry") as string,
+                primary: true,
+                onClick: async () => {
+                  await invoke("retry_download", { downloadId: itemId });
+                },
+              },
+              {
+                label: tr("global_dl.see_in_downloads") as string,
+                onClick: () => { void goto("/downloads"); },
+              },
+            ],
+          });
         } else if (item.status.type === "Complete") {
           loggedQueueTerminal.add(item.id);
           queueToastEligibleIds.delete(item.id);
           addLog("info", "download", `Download complete: ${item.title}`, item.file_path ?? undefined);
           const tr = get(t);
-          showToast("success", tr("toast.generic_download_complete", { name: item.title }));
+          const filePath = item.file_path;
+          const actions: ToastAction[] = [];
+          if (filePath) {
+            actions.push({
+              label: tr("downloads.open_file") as string,
+              primary: true,
+              onClick: async () => {
+                await invoke("open_path_default", { path: filePath });
+              },
+            });
+            actions.push({
+              label: tr("downloads.open_folder") as string,
+              onClick: async () => {
+                await invoke("reveal_file", { path: filePath });
+              },
+            });
+          }
+          showToast("success", item.title, {
+            title: tr("toast.download_complete_title") as string,
+            thumbnail: item.thumbnail_url,
+            actions,
+          });
+          playDownloadCompleteSound();
           void notifyComplete(item.title);
           recordDownloadComplete(item.file_size_bytes ?? 0);
           void rpcSyncIdleStats();
@@ -163,6 +216,8 @@ export async function initDownloadListener(): Promise<() => void> {
           fragmentIndex: d.fragment_index ?? null,
           fragmentCount: d.fragment_count ?? null,
           plannedFormats: d.planned_formats ?? null,
+          peers: d.peers ?? null,
+          segments: d.segments ?? null,
         },
       );
     },
@@ -176,6 +231,21 @@ export async function initDownloadListener(): Promise<() => void> {
     },
   );
 
+  const unlistenHotkeyResult = await listen<{ outcome: string; url: string | null }>(
+    "hotkey-download-result",
+    (event) => {
+      const tr = get(t);
+      const outcome = event.payload.outcome;
+      const ok = outcome === "queued" || outcome === "already_queued";
+      showToast(ok ? "success" : "error", tr(`toast.hotkey_${outcome}`));
+    },
+  );
+
+  const unlistenHotkeyPermission = await listen("hotkey-permission-error", () => {
+    const tr = get(t);
+    showToast("error", tr("toast.hotkey_permission"), 15000);
+  });
+
   const unlistenMediaPreview = await listen<{
     url: string;
     title: string;
@@ -187,26 +257,41 @@ export async function initDownloadListener(): Promise<() => void> {
   });
 
   let cookieErrorShown = false;
-  const cookieCheckInterval = setInterval(async () => {
+  const showCookieError = () => {
     if (cookieErrorShown) return;
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      const hasError = await invoke<boolean>("check_cookie_error");
-      if (hasError && !cookieErrorShown) {
-        cookieErrorShown = true;
-        const tr = get(t);
-        showToast("error", tr("common.cookie_error_message"), 15000);
-        addLog("error", "system", "Cookie access failed - Chrome/Edge cookies are not accessible");
-      }
-    } catch {}
-  }, 5000);
+    cookieErrorShown = true;
+    const tr = get(t);
+    showToast("error", tr("common.cookie_error_message"), 15000);
+    addLog("error", "system", "Cookie access failed - Chrome/Edge cookies are not accessible");
+  };
 
+  const unlistenCookieError = await listen("cookie-error", () => {
+    showCookieError();
+  });
+
+  invoke<boolean>("check_cookie_error")
+    .then((hasError) => {
+      if (hasError) showCookieError();
+    })
+    .catch(() => {});
+
+  if (!queueStateInitialized) {
+    try {
+      const initial = await invoke<QueueItemInfo[]>("get_download_queue");
+      if (!queueStateInitialized) {
+        seedInitialQueue(initial);
+        syncQueueState(initial);
+      }
+    } catch { }
+  }
   return () => {
     unlistenQueueState();
     unlistenQueueItemProgress();
     unlistenFileCopied();
+    unlistenHotkeyResult();
+    unlistenHotkeyPermission();
     unlistenMediaPreview();
-    clearInterval(cookieCheckInterval);
+    unlistenCookieError();
     if (throttleTimer !== null) {
       clearTimeout(throttleTimer);
       throttleTimer = null;

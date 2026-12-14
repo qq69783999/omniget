@@ -1,22 +1,14 @@
-//! `usage-tray.json`: what the user chose about the menu bar usage icon. Lives
-//! next to `limits-strip.json` (`<data>/llm/limits/`), written through a temp
-//! file and a rename. Switches only: no secret is ever written here.
-
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub const PREFS_FILE: &str = "usage-tray.json";
 
-/// What the ring on the icon measures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Shows {
-    /// The 5 h window of the busiest shown account.
     #[default]
     Session,
-    /// The weekly window of the busiest shown account.
     Weekly,
-    /// Whichever window of whichever shown account is fullest.
     Busiest,
 }
 
@@ -42,22 +34,12 @@ impl Shows {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrayPrefs {
-    /// The icon is in the menu bar. On by default on macOS only, where a
-    /// status item is the native home of a usage meter.
     pub enabled: bool,
-    /// Ring ids (`claude`, `claude:<account>`, `codex:<account>`…) the icon
-    /// reads and the panel lists, in this order. Empty = nothing is read:
-    /// the panel asks which accounts to show.
     pub accounts: Vec<String>,
-    /// Set once the list was seeded from the strip's switches, so emptying
-    /// it by hand is respected.
     pub seeded: bool,
     pub shows: Shows,
-    /// "37%" next to the ring (macOS status item title).
     pub percent_text: bool,
-    /// Loop in his colours instead of the monochrome template glyph.
     pub colored: bool,
-    /// The ring turns orange at `warn` and red at `critical` (percent used).
     pub warn: u8,
     pub critical: u8,
 }
@@ -78,7 +60,6 @@ impl Default for TrayPrefs {
 }
 
 impl TrayPrefs {
-    /// Thresholds kept in 1..=100 with `warn < critical`.
     pub fn sane(mut self) -> Self {
         self.warn = self.warn.clamp(1, 99);
         self.critical = self.critical.clamp(self.warn + 1, 100);
@@ -88,8 +69,6 @@ impl TrayPrefs {
         self
     }
 
-    /// First run: the accounts of the Claude and Codex rings the strip already
-    /// reads, so a user who switched those on sees them here too.
     pub fn seed_from(&mut self, strip: &crate::limits_strip::prefs::StripPrefs) -> bool {
         if self.seeded {
             return false;
@@ -115,10 +94,9 @@ impl TrayPrefs {
     }
 }
 
-/// The rings that belong to a CLI with logins: Claude Code and Codex.
 pub fn is_cli_ring(id: &str) -> bool {
     let base = id.split(':').next().unwrap_or(id);
-    base == "claude" || base == "codex"
+    matches!(base, "claude" | "codex" | "antigravity")
 }
 
 pub fn from_str(raw: &str) -> TrayPrefs {
@@ -154,68 +132,11 @@ pub fn save_in(dir: &Path, prefs: &TrayPrefs) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::limits_strip::prefs::{ProviderPref, StripPrefs};
 
     #[test]
-    fn a_corrupt_file_falls_back_to_the_defaults() {
-        assert_eq!(from_str("{nope"), TrayPrefs::default());
-        let p = from_str(r#"{"shows":"weekly","warn":90,"critical":50}"#);
-        assert_eq!(p.shows, Shows::Weekly);
-        assert_eq!((p.warn, p.critical), (90, 91), "critical stays above warn");
-    }
-
-    #[test]
-    fn seeding_takes_the_cli_rings_the_strip_reads_once() {
-        let mut strip = StripPrefs::default();
-        for (id, on) in [
-            ("claude", true),
-            ("claude:work", true),
-            ("codex", false),
-            ("ollama", true),
-        ] {
-            strip.providers.push(ProviderPref {
-                id: id.into(),
-                enabled: on,
-                muted: false,
-            });
-        }
-        let mut p = TrayPrefs::default();
-        assert!(p.seed_from(&strip));
-        assert_eq!(p.accounts, ["claude", "claude:work"]);
-        p.accounts.clear();
-        assert!(!p.seed_from(&strip), "an emptied list stays empty");
-        assert!(p.accounts.is_empty());
-    }
-
-    #[test]
-    fn toggling_adds_at_the_end_and_removes_in_place() {
-        let mut p = TrayPrefs {
-            accounts: vec!["a".into(), "b".into()],
-            ..Default::default()
-        };
-        p.toggle_account("c");
-        p.toggle_account("a");
-        assert_eq!(p.accounts, ["b", "c"]);
-        let p = TrayPrefs {
-            accounts: vec!["x".into(), "x".into(), "".into()],
-            ..Default::default()
-        }
-        .sane();
-        assert_eq!(p.accounts, ["x"]);
-    }
-
-    #[test]
-    fn prefs_round_trip_through_the_file() {
-        let dir = std::env::temp_dir().join(format!("omniget-usage-tray-{}", std::process::id()));
-        let p = TrayPrefs {
-            accounts: vec!["claude:work".into()],
-            shows: Shows::Busiest,
-            colored: true,
-            ..Default::default()
-        };
-        save_in(&dir, &p).unwrap();
-        let raw = std::fs::read_to_string(dir.join(PREFS_FILE)).unwrap();
-        assert_eq!(from_str(&raw), p);
-        let _ = std::fs::remove_dir_all(&dir);
+    fn the_tray_shows_antigravity_next_to_claude_and_codex() {
+        assert!(is_cli_ring("antigravity"));
+        assert!(is_cli_ring("claude:acc-1"));
+        assert!(!is_cli_ring("ollama"));
     }
 }

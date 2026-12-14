@@ -1,9 +1,13 @@
+pub mod arxiv;
 pub mod bilibili;
 pub mod bluesky;
 pub mod cookie_provider;
 pub mod direct_file;
 pub mod douyin;
+pub mod ftp;
 pub mod generic_ytdlp;
+pub mod github_release;
+pub mod huggingface;
 pub mod instagram;
 pub mod p2p;
 pub mod p2p_words;
@@ -17,11 +21,15 @@ pub mod twitter;
 pub mod vimeo;
 pub mod youtube;
 
+pub use arxiv::ArxivDownloader;
 pub use bilibili::BilibiliDownloader;
 pub use bluesky::BlueskyDownloader;
 pub use direct_file::DirectFileDownloader;
 pub use douyin::DouyinDownloader;
+pub use ftp::FtpDownloader;
 pub use generic_ytdlp::GenericYtdlpDownloader;
+pub use github_release::GitHubReleaseDownloader;
+pub use huggingface::HuggingFaceDownloader;
 pub use instagram::InstagramDownloader;
 pub use p2p::P2pDownloader;
 pub use pinterest::PinterestDownloader;
@@ -40,9 +48,10 @@ use std::str::FromStr;
 
 const DIRECT_FILE_EXTENSIONS: &[&str] = &[
     "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "exe", "msi", "dmg", "pkg", "deb",
-    "rpm", "appimage", "apk", "iso", "pdf", "epub", "mobi", "doc", "docx", "xls", "xlsx", "ppt",
-    "pptx", "odt", "ods", "odp", "rtf", "txt", "csv", "jpg", "jpeg", "png", "gif", "webp", "bmp",
-    "tiff", "svg", "heic", "avif", "bin", "dat", "img", "jar", "whl", "cab", "tbz", "lz4",
+    "rpm", "appimage", "apk", "iso", "pdf", "epub", "kepub", "mobi", "azw3", "fb2", "fbz", "cbz",
+    "cbr", "cb7", "cbt", "djvu", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp",
+    "rtf", "txt", "csv", "jpg", "jpeg", "png", "gif", "webp", "bmp", "tiff", "svg", "heic", "avif",
+    "bin", "dat", "img", "jar", "whl", "cab", "tbz", "lz4",
 ];
 
 pub fn is_direct_file_url(url_str: &str) -> bool {
@@ -125,15 +134,27 @@ impl FromStr for Platform {
 
 impl Platform {
     pub fn from_url(url_str: &str) -> Option<Self> {
-        // P2P share codes: "p2p:word-word-word-word"
         if url_str.starts_with("p2p:") {
             return Some(Platform::Other("p2p".to_string()));
         }
 
-        // Magnet links have no hostname, detect by scheme prefix
-        // .torrent URLs are also handled by the magnet downloader
-        if url_str.starts_with("magnet:") || url_str.ends_with(".torrent") {
+        if url_str.starts_with("magnet:")
+            || url_str.ends_with(".torrent")
+            || is_bare_info_hash(url_str)
+        {
             return Some(Platform::Other("magnet".to_string()));
+        }
+
+        if arxiv::parse_arxiv_url(url_str).is_some() {
+            return Some(Platform::Other("arxiv".to_string()));
+        }
+
+        if huggingface::parse_huggingface_url(url_str).is_some_and(|r| r.file_path.is_some()) {
+            return Some(Platform::Other("huggingface".to_string()));
+        }
+
+        if github_release::is_github_download_url(url_str) {
+            return Some(Platform::Other("github".to_string()));
         }
 
         let parsed = url::Url::parse(url_str).ok()?;
@@ -190,21 +211,19 @@ impl Platform {
             None
         }
     }
+}
 
-    pub fn all() -> &'static [Platform] {
-        &[
-            Platform::YouTube,
-            Platform::Instagram,
-            Platform::Threads,
-            Platform::TikTok,
-            Platform::Twitter,
-            Platform::Reddit,
-            Platform::Twitch,
-            Platform::Pinterest,
-            Platform::Bluesky,
-            Platform::Telegram,
-            Platform::Vimeo,
-            Platform::Bilibili,
-        ]
+pub fn is_bare_info_hash(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.len() == 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
     }
+    if trimmed.len() == 32
+        && trimmed
+            .bytes()
+            .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'2'..=b'7'))
+    {
+        return true;
+    }
+    false
 }

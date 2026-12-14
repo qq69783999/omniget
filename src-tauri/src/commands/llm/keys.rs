@@ -1,55 +1,27 @@
-//! AI keys, usage report and the MCP server switch the LLM screens use.
-
-use omniget_core::core::tools::{ai_keys, usage};
+use omniget_core::core::tools::ai_keys;
 use serde::Serialize;
 
-fn err<E: std::fmt::Display>(e: E) -> String {
-    e.to_string()
+#[derive(Serialize)]
+pub struct KindView {
+    #[serde(flatten)]
+    kind: ai_keys::Kind,
+    needs_key: bool,
+    accepts_key: bool,
+    base_url_editable: bool,
 }
 
-#[tauri::command]
-pub async fn tool_usage_report(days: Option<u32>) -> usage::UsageReport {
-    usage::report(days.unwrap_or(30)).await
+#[tauri::command(root = "omniget_ipc")]
+pub fn tool_keys_kinds() -> Vec<KindView> {
+    ai_keys::KINDS
+        .iter()
+        .map(|kind| KindView {
+            needs_key: kind.needs_key(),
+            accepts_key: kind.accepts_key(),
+            base_url_editable: kind.base_url_editable(),
+            kind: kind.clone(),
+        })
+        .collect()
 }
-
-// ── Chaves de API (estudo 24) ──
-
-#[tauri::command]
-pub fn tool_keys_kinds() -> Vec<ai_keys::Kind> {
-    ai_keys::KINDS.to_vec()
-}
-
-#[tauri::command]
-pub fn tool_keys_list() -> Vec<ai_keys::KeyView> {
-    ai_keys::list()
-}
-
-#[tauri::command]
-pub fn tool_keys_save(entry: ai_keys::KeyEntry) -> Result<ai_keys::KeyView, String> {
-    ai_keys::upsert(entry).map_err(err)
-}
-
-#[tauri::command]
-pub async fn tool_keys_test(id: String) -> Result<ai_keys::KeyView, String> {
-    ai_keys::test(&id).await.map_err(err)
-}
-
-// ── Sign in with OpenRouter (OAuth PKCE, sem backend) ──
-//
-// Two steps, because the browser round-trip happens in between: the UI opens
-// `url`, OpenRouter sends the user back to `omniget://openrouter-auth?state=…`
-// with `code` appended, and the deep-link handler hands both to `_finish`. The
-// state is mandatory there: a callback without the one this process generated is
-// refused. The verifier stays in the core and the key goes straight into the
-// secret store — neither ever reaches the frontend.
-
-/// Starts the flow: returns the URL to open and the state to echo back.
-#[tauri::command]
-pub fn tool_ai_keys_openrouter_pkce() -> ai_keys::PkceStart {
-    ai_keys::pkce_start()
-}
-
-// ── Servidor MCP ──
 
 #[derive(Serialize)]
 pub struct McpStatus {
@@ -62,7 +34,7 @@ pub struct McpStatus {
     pub snippets: Vec<(String, String)>,
 }
 
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub fn tool_mcp_status(app: tauri::AppHandle) -> McpStatus {
     let settings = crate::storage::config::load_settings(&app);
     let url = if settings.bridge.port == 0 {
@@ -88,101 +60,97 @@ pub fn tool_mcp_status(app: tauri::AppHandle) -> McpStatus {
     }
 }
 
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub fn tool_mcp_set_enabled(enabled: bool) -> Result<bool, String> {
     crate::mcp::set_enabled(enabled)?;
     Ok(crate::mcp::enabled())
 }
 
-/// Faz um `initialize` + `tools/list` de verdade contra o proprio endpoint,
-/// para provar que a porta, o token e o servidor respondem.
-#[tauri::command]
-pub async fn tool_mcp_selftest(app: tauri::AppHandle) -> Result<String, String> {
-    let settings = crate::storage::config::load_settings(&app);
-    if settings.bridge.port == 0 {
-        return Err("bridge sem porta".into());
-    }
-    let url = format!("http://127.0.0.1:{}/mcp", settings.bridge.port);
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(err)?;
-    let grant =
-        crate::mcp::policy::create("Local connection test".into(), vec!["discover".into()])?;
-    struct Revoke(String);
-    impl Drop for Revoke {
-        fn drop(&mut self) {
-            let _ = crate::mcp::policy::revoke(&self.0);
-        }
-    }
-    let _revoke = Revoke(grant.principal.id.clone());
-    let init = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": crate::mcp::PROTOCOL, "capabilities": {}, "clientInfo": { "name": "omniget-selftest", "version": "1" } } });
-    let r: serde_json::Value = client
-        .post(&url)
-        .bearer_auth(&grant.token)
-        .header("Accept", "application/json, text/event-stream")
-        .header("MCP-Protocol-Version", crate::mcp::PROTOCOL)
-        .json(&init)
-        .send()
-        .await
-        .map_err(err)?
-        .error_for_status()
-        .map_err(err)?
-        .json()
-        .await
-        .map_err(err)?;
-    let version = r["result"]["protocolVersion"]
-        .as_str()
-        .unwrap_or("?")
-        .to_string();
-    let list = serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
-    let r: serde_json::Value = client
-        .post(&url)
-        .bearer_auth(&grant.token)
-        .header("Accept", "application/json, text/event-stream")
-        .header("MCP-Protocol-Version", crate::mcp::PROTOCOL)
-        .json(&list)
-        .send()
-        .await
-        .map_err(err)?
-        .json()
-        .await
-        .map_err(err)?;
-    let n = r["result"]["tools"]
-        .as_array()
-        .map(|a| a.len())
-        .unwrap_or(0);
-    Ok(format!("{} · {} tools · {}", version, n, url))
+#[tauri::command(root = "omniget_ipc")]
+pub fn tool_mcp_access_get() -> serde_json::Value {
+    crate::mcp::access::describe()
 }
 
-// ── MCP clients and grants ──
+#[tauri::command(root = "omniget_ipc")]
+pub fn tool_mcp_access_set(
+    access: crate::mcp::access::Access,
+) -> Result<serde_json::Value, String> {
+    crate::mcp::access::set(access)?;
+    Ok(crate::mcp::access::describe())
+}
 
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub fn tool_mcp_clients() -> Result<Vec<crate::mcp::policy::Principal>, String> {
     crate::mcp::policy::list()
 }
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub fn tool_mcp_client_create(
     name: String,
     scopes: Vec<String>,
 ) -> Result<crate::mcp::policy::ConnectionGrant, String> {
     crate::mcp::policy::create(name, scopes)
 }
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
+pub async fn connect_ai_create(
+    app: tauri::AppHandle,
+    name: String,
+    preset: String,
+    remote: bool,
+    days: Option<u32>,
+) -> Result<crate::mcp::public::Created, String> {
+    let preset = crate::mcp::public::Preset::parse(&preset).ok_or("INVALID_PRESET")?;
+    let url = if remote {
+        let status = crate::mcp::tunnel::start(&app).await?;
+        status.url.ok_or("tunnel_not_ready")?
+    } else {
+        let port = crate::storage::config::load_settings(&app).bridge.port;
+        if port == 0 {
+            return Err("BRIDGE_OFF".into());
+        }
+        format!("http://127.0.0.1:{port}/mcp")
+    };
+    let created = crate::mcp::public::create(&name, preset, remote, days, &url)?;
+    let _ = tauri::Emitter::emit(&app, "connect-changed", ());
+    Ok(created)
+}
+
+#[tauri::command(root = "omniget_ipc")]
+pub fn connect_ai_list() -> Result<Vec<crate::mcp::public::Listed>, String> {
+    crate::mcp::public::list()
+}
+
+#[tauri::command(root = "omniget_ipc")]
+pub fn connect_tunnel_status() -> crate::mcp::tunnel::Status {
+    crate::mcp::tunnel::status()
+}
+
+#[tauri::command(root = "omniget_ipc")]
+pub async fn connect_tunnel_start(
+    app: tauri::AppHandle,
+) -> Result<crate::mcp::tunnel::Status, String> {
+    crate::mcp::tunnel::start(&app).await
+}
+
+#[tauri::command(root = "omniget_ipc")]
+pub fn connect_tunnel_stop(app: tauri::AppHandle) -> crate::mcp::tunnel::Status {
+    crate::mcp::tunnel::stop(&app)
+}
+
+#[tauri::command(root = "omniget_ipc")]
 pub fn tool_mcp_client_revoke(id: String) -> Result<(), String> {
     crate::mcp::policy::revoke(&id)
 }
 
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub fn tool_mcp_root_grant(principal: String, path: String) -> Result<String, String> {
     crate::mcp::artifacts::grant_root(&principal, std::path::Path::new(&path))
 }
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub fn tool_mcp_root_revoke(id: String) -> Result<(), String> {
     crate::mcp::artifacts::revoke_root(&id)
 }
 
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub fn tool_mcp_client_snippets(
     app: tauri::AppHandle,
     token: String,
@@ -195,12 +163,10 @@ pub fn tool_mcp_client_snippets(
     ))
 }
 
-/// Trusted desktop grant creation. Remote tools can only select this ceiling.
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub async fn tool_mcp_executors(
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<serde_json::Value, String> {
-    // Claude Code qualifies only after its installed flags are probed.
     for a in state.llm.roster() {
         if matches!(&a.runtime,omniget_core::core::llm::agent::RuntimeKind::Cli{cli,..} if cli=="claude")
         {
@@ -211,8 +177,6 @@ pub async fn tool_mcp_executors(
     Ok(executors_now(&state))
 }
 fn executors_now(state: &tauri::State<'_, crate::AppState>) -> serde_json::Value {
-    // Bots derived by an external client belong to its grant; they are not
-    // executors a person can hand to another grant.
     let derived = omniget_core::core::assist::db::global()
         .ok()
         .and_then(|db| omniget_core::core::assist::external_config::derived_bot_marks(&db).ok())
@@ -229,7 +193,7 @@ fn executors_now(state: &tauri::State<'_, crate::AppState>) -> serde_json::Value
         )
         .collect::<Vec<_>>())
 }
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub fn tool_mcp_execution_grant(
     state: tauri::State<'_, crate::AppState>,
     principal: String,
@@ -292,17 +256,12 @@ pub fn tool_mcp_execution_grant(
     )
 }
 
-/// Trusted desktop revocation of ONE execution grant (L4): its derived bots
-/// are disabled, its rooms archived and its pending tasks failed; running
-/// missions stop at the next authority check. The client and its other
-/// grants stay live.
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub fn tool_mcp_execution_grant_revoke(grant_id: String) -> Result<(), String> {
     let db = omniget_core::core::assist::db::global()?;
     omniget_core::core::assist::authority::revoke(&db, &grant_id)
 }
 
-/// `/Users/me/x` → `~/x`, for display only.
 fn short_path(p: &str) -> String {
     match dirs::home_dir().and_then(|h| h.to_str().map(str::to_owned)) {
         Some(h)
@@ -317,16 +276,11 @@ fn short_path(p: &str) -> String {
     }
 }
 
-/// Trusted, read-only view of what each MCP client may execute (execution
-/// grants) and which folder it may transfer from (file roots). Tokens and
-/// identities are never returned.
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub fn tool_mcp_execution_grants_list(
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<serde_json::Value, String> {
     use serde_json::json;
-    // Names of every client, revoked ones included (a revoked client's grants
-    // still show who they belonged to). The policy store is opened read-only.
     let policy = omniget_core::core::tools::tools_dir()
         .map(|d| d.join("mcp").join("policy.sqlite3"))
         .filter(|p| p.is_file())
@@ -355,7 +309,6 @@ pub fn tool_mcp_execution_grants_list(
                 }
             }
         }
-        // The table only exists once a transfer folder was granted.
         if let Ok(mut st) = c.prepare(
             "SELECT id,principal,path FROM file_roots WHERE revoked=0 AND id NOT LIKE 'exec:%'",
         ) {
@@ -400,8 +353,6 @@ pub fn tool_mcp_execution_grants_list(
             "revoked":revoked!=0||client_revoked,
         }));
     }
-    // Bots the clients derived (`agents_prepare`), read-only, under their
-    // client's grants; revoked with `assist_mcp_derived_bot_revoke`.
     let derived:Vec<serde_json::Value>=omniget_core::core::assist::external_config::derived_local(&db).unwrap_or_default().into_iter().map(|d|{
         let (name,client_revoked)=names.get(&d.principal).cloned().unwrap_or_else(||(d.principal.clone(),false));
         json!({
@@ -414,12 +365,12 @@ pub fn tool_mcp_execution_grants_list(
     Ok(json!({"grants":grants,"roots":roots,"derived":derived}))
 }
 
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub fn tool_mcp_network_grant(principal: String, endpoints: Vec<String>) -> Result<(), String> {
     crate::mcp::network_grants::set(&principal, &endpoints)
 }
 
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub fn tool_mcp_gateway_grant(
     principal: String,
     write: bool,
@@ -428,12 +379,12 @@ pub fn tool_mcp_gateway_grant(
     crate::mcp::gateway_grants::set(&principal, write, transfer)
 }
 
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub fn tool_mcp_media_configure(path: String) -> Result<(), String> {
     let db = omniget_core::core::assist::db::global()?;
     omniget_core::core::assist::media_tools::configure_local_cli(&db, std::path::Path::new(&path))
 }
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub fn tool_mcp_media_budget(
     principal: String,
     mission: String,

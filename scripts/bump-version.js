@@ -92,8 +92,11 @@ if (fs.existsSync(pkgLockPath)) {
   });
 }
 
-const cargoTomlPath = path.join(root, "src-tauri", "Cargo.toml");
-writeText(cargoTomlPath, (content) => {
+const cargoTomlPaths = [
+  path.join(root, "src-tauri", "Cargo.toml"),
+  path.join(root, "src-tauri", "omniget-cli", "Cargo.toml"),
+];
+for (const cargoTomlPath of cargoTomlPaths) writeText(cargoTomlPath, (content) => {
   const lines = content.split("\n");
   let inPackage = false;
   let replaced = false;
@@ -111,7 +114,7 @@ writeText(cargoTomlPath, (content) => {
     }
   }
   if (!replaced) {
-    console.error("Failed to update version in Cargo.toml");
+    console.error(`Failed to update version in ${path.relative(root, cargoTomlPath)}`);
     process.exit(1);
   }
   return lines.join("\n");
@@ -121,7 +124,7 @@ const cargoLockPath = path.join(root, "src-tauri", "Cargo.lock");
 if (fs.existsSync(cargoLockPath)) {
   writeText(cargoLockPath, (content) => {
     return content.replace(
-      /(name = "omniget"\nversion = ")([^"]+)(")/,
+      /(name = "omniget(?:-cli)?"\nversion = ")([^"]+)(")/g,
       (_, a, _b, c) => `${a}${version}${c}`
     );
   });
@@ -142,24 +145,14 @@ if (fs.existsSync(changelogStorePath)) {
   );
 }
 
-const aboutProjectPath = path.join(root, "src", "routes", "about", "project", "+page.svelte");
-if (fs.existsSync(aboutProjectPath)) {
-  writeText(aboutProjectPath, (content) =>
-    content.replace(
-      /(const\s+APP_VERSION\s*=\s*")[^"]+(";)/,
-      (_, a, c) => `${a}${version}${c}`
-    )
-  );
-}
-
-// MCP Registry entry: the release workflow fills in fileSha256 and uploads
-// the final server.json next to omniget-mcp.mcpb.
 const serverJsonPath = path.join(root, "server.json");
 if (fs.existsSync(serverJsonPath)) {
   writeJson(serverJsonPath, (server) => {
     server.version = version;
     for (const pkg of server.packages ?? []) {
       if (pkg.registryType === "mcpb") {
+        // WHY: package-mcpb.mjs computes the digest after signing.
+        delete pkg.fileSha256;
         pkg.identifier = pkg.identifier.replace(
           /\/releases\/download\/v[^/]+\//,
           `/releases/download/v${version}/`

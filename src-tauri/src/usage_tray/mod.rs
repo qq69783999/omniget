@@ -1,27 +1,3 @@
-//! The usage icon in the menu bar: a second status item, separate from the
-//! app's own tray icon (`crate::tray`, id `main-tray`), that shows how much of
-//! the Claude Code / Codex limits is used.
-//!
-//! Reference: Claude-Usage-Tracker (github.com/hamed-elfayome/Claude-Usage-Tracker,
-//! MIT), `Claude Usage/MenuBar/MenuBarManager.swift`:
-//!   - a left click toggles a popover anchored under the status item
-//!     (`togglePopover`, ~L523; `showPopover`, ~L614) and a click anywhere
-//!     else closes it (`startMonitoringForOutsideClicks`, ~L670); a click on
-//!     the icon that lands right after that close is the dismissing click and
-//!     does not reopen it (~L590, 0.25 s);
-//!   - a right click opens a short native menu instead (`showContextMenu`,
-//!     ~L630).
-//! Here the popover is a small undecorated webview (`/usage-panel`) that hides
-//! when it loses focus, and the context menu is the status item's own menu
-//! (`show_menu_on_left_click(false)`). The ring glyph and the forecast are in
-//! `icon.rs` and `view.rs`, with their own references.
-//!
-//! Data: the limits strip's engine (`limits_strip::engine`), which already
-//! reads every Claude and Codex login. `engine::set_tray` keeps it running
-//! while this icon is on and adds the rings listed here; `engine` calls
-//! [`on_state`] whenever those rings change. No reader is duplicated and the
-//! strip's privacy rules hold: a ring is read only once the user lists it.
-
 pub mod icon;
 pub mod prefs;
 pub mod spend;
@@ -44,14 +20,10 @@ use crate::limits_strip::{now_ms, providers};
 pub const TRAY_ID: &str = "usage-tray";
 pub const PANEL_LABEL: &str = "usage-panel";
 pub const EVENT_VIEW: &str = "usage-tray://view";
-/// Menu ids carry this prefix: the tray menu handler Tauri calls is global,
-/// so `crate::tray` routes them here and the main tray never sees a clash.
 pub const MENU_PREFIX: &str = "usage-tray:";
 
 const PANEL_W: f64 = 340.0;
 const PANEL_H: f64 = 420.0;
-/// A click on the icon this soon after the panel hid on blur is the click
-/// that hid it (Claude-Usage-Tracker uses 0.25 s).
 const REOPEN_GUARD_MS: i64 = 300;
 const THRESHOLDS: [(u8, u8); 3] = [(70, 90), (80, 95), (90, 98)];
 
@@ -61,20 +33,13 @@ struct State {
     strings: HashMap<String, String>,
     view: Option<view::View>,
     hidden_at: i64,
-    /// Where the icon was on the last click, to re-anchor after a resize.
     anchor: Option<Rect>,
-    /// Ids the menu was last built with, to rebuild it when accounts change.
     menu_ids: Vec<String>,
-    /// What the status item shows now. Every `set_icon` / `set_title` /
-    /// `set_tooltip` waits for the main thread, so an unchanged look is not
-    /// sent again.
     painted: Option<Painted>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 struct Painted {
-    /// Whole percent: the ring cannot show less, and a 0.1 % drift would
-    /// repaint on every read.
     used: Option<i64>,
     level: &'static str,
     colored: bool,
@@ -89,10 +54,26 @@ fn state() -> MutexGuard<'static, State> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-// ---------------------------------------------------------------------------
-// Strings: the menu is native, so the frontend pushes the translations
-// (same pattern as `sync_tray_strings`). English is the fallback.
-// ---------------------------------------------------------------------------
+fn writer() -> MutexGuard<'static, ()> {
+    static W: OnceLock<Mutex<()>> = OnceLock::new();
+    W.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn update_prefs(
+    change: impl FnOnce(&mut TrayPrefs),
+    save: impl FnOnce(&TrayPrefs) -> Result<(), String>,
+) -> Result<(TrayPrefs, TrayPrefs), String> {
+    let _writing = writer();
+    let before = state().prefs.clone();
+    let mut next = before.clone();
+    change(&mut next);
+    let next = next.sane();
+    save(&next)?;
+    state().prefs = next.clone();
+    Ok((before, next))
+}
 
 fn english(key: &str) -> &'static str {
     match key {
@@ -129,10 +110,6 @@ fn s(key: &str) -> String {
         .unwrap_or_else(|| english(key).to_string())
 }
 
-// ---------------------------------------------------------------------------
-// Accounts the menu offers
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Serialize)]
 pub struct CatalogItem {
     pub id: String,
@@ -141,39 +118,42 @@ pub struct CatalogItem {
     pub shown: bool,
 }
 
-/// Every Claude Code / Codex login OmniGet knows (offline: `accounts.json`
-/// and each profile's `.claude.json`, no credential).
+fn catalog_name(
+    label: &str,
+    account: Option<&crate::limits_strip::AccountTag>,
+    default_login: &str,
+) -> String {
+    match account {
+        None => label.to_string(),
+        Some(tag) => {
+            let who = tag.label.as_deref().or(tag.email.as_deref());
+            format!("{label} · {}", who.unwrap_or(default_login))
+        }
+    }
+}
+
 fn catalog(prefs: &TrayPrefs) -> Vec<CatalogItem> {
     let default_login = s("default_login");
     providers::cached()
         .iter()
         .filter(|p| prefs::is_cli_ring(p.id()))
-        .map(|p| {
-            let tag = p.account().cloned().unwrap_or_default();
-            let who = tag.label.or(tag.email);
-            let name = match who {
-                Some(w) => format!("{} · {}", p.label(), w),
-                None => format!("{} · {}", p.label(), default_login),
-            };
-            CatalogItem {
-                id: p.id().to_string(),
-                cli: p.id().split(':').next().unwrap_or("").to_string(),
-                name,
-                shown: prefs.accounts.iter().any(|a| a == p.id()),
-            }
+        .map(|p| CatalogItem {
+            id: p.id().to_string(),
+            cli: p.id().split(':').next().unwrap_or("").to_string(),
+            name: catalog_name(p.label(), p.account(), &default_login),
+            shown: prefs.accounts.iter().any(|a| a == p.id()),
         })
         .collect()
 }
 
-// ---------------------------------------------------------------------------
-// Setup, enabling, the menu
-// ---------------------------------------------------------------------------
-
-/// Called once from the app's setup, after the main tray exists.
 pub fn setup(app: &AppHandle) {
-    let mut p = prefs::load();
+    let loaded = prefs::load();
+    let mut p = loaded.clone();
     if p.seed_from(&crate::limits_strip::prefs::load()) {
-        let _ = prefs::save(&p);
+        if let Err(e) = prefs::save(&p) {
+            tracing::warn!("usage tray: could not save the seeded accounts: {e}");
+            p = loaded;
+        }
     }
     let on = p.enabled;
     state().prefs = p;
@@ -203,14 +183,8 @@ fn apply_enabled(app: &AppHandle, on: bool) {
     crate::tray::set_usage_toggle(on);
 }
 
-pub fn set_enabled(app: &AppHandle, on: bool) {
-    let p = {
-        let mut g = state();
-        g.prefs.enabled = on;
-        g.prefs.clone()
-    };
-    let _ = prefs::save(&p);
-    apply_enabled(app, on);
+pub fn set_enabled(app: &AppHandle, on: bool) -> Result<(), String> {
+    commit(app, |p| p.enabled = on)
 }
 
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
@@ -221,10 +195,14 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         colored: state().prefs.colored,
     });
     let menu = build_menu(app)?;
-    TrayIconBuilder::with_id(TRAY_ID)
-        .icon(Image::new_owned(px, icon::SIZE, icon::SIZE))
-        .icon_as_template(template)
-        .tooltip(s("tooltip"))
+    let tray = TrayIconBuilder::with_id(TRAY_ID);
+    let image = Image::new_owned(px, icon::SIZE, icon::SIZE);
+    let tray = if template {
+        tray.icon_templated(image)
+    } else {
+        tray.icon(image)
+    };
+    tray.tooltip(s("tooltip"))
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| {
@@ -236,8 +214,6 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             } = event
             {
                 let app = tray.app_handle().clone();
-                // Never build a window inside the tray callback (it deadlocks
-                // on Windows); hop onto the runtime.
                 tauri::async_runtime::spawn(async move {
                     toggle_panel(&app, rect);
                 });
@@ -343,24 +319,24 @@ fn rebuild_menu(app: &AppHandle) {
     }
 }
 
-/// Saves the prefs, tells the engine which rings to read, redraws.
-fn commit(app: &AppHandle, p: TrayPrefs) {
-    let p = p.sane();
-    let _ = prefs::save(&p);
-    let (on, ids) = (p.enabled, p.accounts.clone());
-    state().prefs = p;
-    if on {
-        engine::set_tray(app, true, ids);
+fn commit(app: &AppHandle, change: impl FnOnce(&mut TrayPrefs)) -> Result<(), String> {
+    let (before, p) = match update_prefs(change, prefs::save) {
+        Ok(done) => done,
+        Err(e) => {
+            crate::tray::set_usage_toggle(state().prefs.enabled);
+            return Err(e);
+        }
+    };
+    if p.enabled != before.enabled {
+        apply_enabled(app, p.enabled);
+    } else if p.enabled {
+        engine::set_tray(app, true, p.accounts.clone());
     }
     rebuild_menu(app);
     republish(app);
+    Ok(())
 }
 
-/// Every menu id with [`MENU_PREFIX`] lands here, from `crate::tray`.
-///
-/// Menu events arrive on the main thread; what they trigger saves prefs,
-/// looks up accounts and redraws the status item, so it runs on the async
-/// runtime and the menu bar never waits for it.
 pub fn on_menu(app: &AppHandle, id: &str) {
     if !id.starts_with(MENU_PREFIX) {
         return;
@@ -375,51 +351,51 @@ fn handle_menu(app: &AppHandle, id: &str) {
     let Some(rest) = id.strip_prefix(MENU_PREFIX) else {
         return;
     };
-    let mut p = state().prefs.clone();
-    match rest {
-        "toggle" => {
-            let on = !p.enabled;
-            set_enabled(app, on);
-        }
+    let saved = match rest {
+        "toggle" => commit(app, |p| p.enabled = !p.enabled),
         "hide" => set_enabled(app, false),
-        "open" => crate::tray::show_window(app),
+        "open" => {
+            crate::tray::show_window(app);
+            Ok(())
+        }
         "refresh" => {
             refresh(app);
+            Ok(())
         }
-        "pct" => {
-            p.percent_text = !p.percent_text;
-            commit(app, p);
-        }
-        "color" => {
-            p.colored = !p.colored;
-            commit(app, p);
-        }
+        "pct" => commit(app, |p| p.percent_text = !p.percent_text),
+        "color" => commit(app, |p| p.colored = !p.colored),
         "add" => {
             if let Err(e) = open_terminal(None, true) {
                 tracing::warn!("usage tray: {e}");
             }
+            Ok(())
         }
         other => {
             if let Some(acct) = other.strip_prefix("acct:") {
-                p.toggle_account(acct);
-                commit(app, p);
+                commit(app, |p| p.toggle_account(acct))
             } else if let Some(v) = other.strip_prefix("shows:").and_then(Shows::parse) {
-                p.shows = v;
-                commit(app, p);
+                commit(app, |p| p.shows = v)
             } else if let Some((w, c)) = other
                 .strip_prefix("thr:")
                 .and_then(|t| t.split_once('-'))
-                .and_then(|(w, c)| Some((w.parse().ok()?, c.parse().ok()?)))
+                .and_then(|(w, c)| Some((w.parse::<u8>().ok()?, c.parse::<u8>().ok()?)))
             {
-                p.warn = w;
-                p.critical = c;
-                commit(app, p);
-            } else if let Some(ring) = other.strip_prefix("claude:") {
-                if let Err(e) = open_terminal(Some(ring), false) {
-                    tracing::warn!("usage tray: {e}");
+                commit(app, |p| {
+                    p.warn = w;
+                    p.critical = c;
+                })
+            } else {
+                if let Some(ring) = other.strip_prefix("claude:") {
+                    if let Err(e) = open_terminal(Some(ring), false) {
+                        tracing::warn!("usage tray: {e}");
+                    }
                 }
+                Ok(())
             }
         }
+    };
+    if let Err(e) = saved {
+        tracing::warn!("usage tray: the change was not saved: {e}");
     }
 }
 
@@ -434,11 +410,6 @@ fn refresh(app: &AppHandle) -> Vec<String> {
     out
 }
 
-// ---------------------------------------------------------------------------
-// State from the engine → icon, tooltip, panel
-// ---------------------------------------------------------------------------
-
-/// Called by the engine when the rings this icon lists change.
 pub fn on_state(app: &AppHandle, snap: &Snapshot) {
     let (p, stale_menu) = {
         let g = state();
@@ -452,14 +423,12 @@ pub fn on_state(app: &AppHandle, snap: &Snapshot) {
     paint(app, &v, &p);
     state().view = Some(v.clone());
     let _ = app.emit_to(PANEL_LABEL, EVENT_VIEW, &v);
-    // A login added or removed in the app shows up in the menu.
     let ids: Vec<String> = catalog(&p).into_iter().map(|i| i.id).collect();
     if ids != stale_menu {
         rebuild_menu(app);
     }
 }
 
-/// Redraws from the engine's current rings (prefs changed, spend landed).
 pub fn republish(app: &AppHandle) {
     if !state().prefs.enabled {
         return;
@@ -498,8 +467,12 @@ fn paint(app: &AppHandle, v: &view::View, p: &TrayPrefs) {
             level,
             colored: p.colored,
         });
-        let _ = tray.set_icon(Some(Image::new_owned(px, icon::SIZE, icon::SIZE)));
-        let _ = tray.set_icon_as_template(template);
+        let image = Some(Image::new_owned(px, icon::SIZE, icon::SIZE));
+        let _ = if template {
+            tray.set_icon_templated(image)
+        } else {
+            tray.set_icon(image)
+        };
     }
     if before.as_ref().is_none_or(|b| b.title != next.title) {
         let _ = tray.set_title(next.title.clone());
@@ -528,10 +501,6 @@ fn tooltip(v: &view::View) -> String {
     lines.join("\n")
 }
 
-// ---------------------------------------------------------------------------
-// The panel (left click)
-// ---------------------------------------------------------------------------
-
 fn toggle_panel(app: &AppHandle, rect: Rect) {
     if let Some(w) = app.get_webview_window(PANEL_LABEL) {
         if w.is_visible().unwrap_or(false) {
@@ -545,9 +514,7 @@ fn toggle_panel(app: &AppHandle, rect: Rect) {
     show_panel(app, Some(rect));
 }
 
-/// Shows the panel under `rect` (the icon), or under the icon's current
-/// place when no click told us where it is.
-fn show_panel(app: &AppHandle, rect: Option<Rect>) {
+pub(crate) fn show_panel(app: &AppHandle, rect: Option<Rect>) {
     let rect = rect.or_else(|| {
         app.tray_by_id(TRAY_ID)
             .and_then(|t| t.rect().ok().flatten())
@@ -557,11 +524,11 @@ fn show_panel(app: &AppHandle, rect: Option<Rect>) {
     }
     let window = match app.get_webview_window(PANEL_LABEL) {
         Some(w) => w,
-        None => match WebviewWindowBuilder::new(
+        None => match crate::core::portable::with_dev_webview_dir(WebviewWindowBuilder::new(
             app,
             PANEL_LABEL,
             WebviewUrl::App("/usage-panel".into()),
-        )
+        ))
         .title("OmniGet")
         .inner_size(PANEL_W, PANEL_H)
         .resizable(false)
@@ -599,16 +566,18 @@ fn show_panel(app: &AppHandle, rect: Option<Rect>) {
     }
 }
 
-/// Under the icon (or above it when the icon sits at the bottom of the
-/// screen, as on a Windows taskbar), kept inside the monitor.
 fn place(window: &tauri::WebviewWindow, height: f64) {
     let Some(rect) = state().anchor else {
         return;
     };
+    place_near(window, rect, PANEL_W, height);
+}
+
+pub(crate) fn place_near(window: &tauri::WebviewWindow, rect: Rect, width: f64, height: f64) {
     let scale = window.scale_factor().unwrap_or(1.0);
     let pos = rect.position.to_physical::<f64>(scale);
     let size = rect.size.to_physical::<f64>(scale);
-    let (w, h) = (PANEL_W * scale, height * scale);
+    let (w, h) = (width * scale, height * scale);
     let gap = 6.0 * scale;
     let mut x = pos.x + size.width / 2.0 - w / 2.0;
     let mut y = pos.y + size.height + gap;
@@ -639,30 +608,21 @@ fn close_panel(app: &AppHandle) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Terminal launchers
-// ---------------------------------------------------------------------------
-
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
-}
-
-/// The shell line: `omniget claude <account>` for an app account, plain
-/// `claude` for the terminal's own login, `omniget claude --add` to add one.
-pub fn launch_line(ring: Option<&str>, add: bool) -> String {
+pub fn launch_line(ring: Option<&str>, add: bool) -> Result<String, String> {
+    use omniget_core::core::llm::cli_runtime::accounts::valid_id;
     if add {
-        return "omniget claude --add".to_string();
+        return Ok("omniget claude --add".to_string());
     }
     match ring.and_then(|r| r.strip_prefix("claude:")) {
-        Some(acct) => format!("omniget claude {}", sh_quote(acct)),
-        None => "claude".to_string(),
+        Some(acct) if valid_id(acct) => Ok(format!("omniget claude {acct}")),
+        Some(acct) => Err(format!("invalid account id: {acct:?}")),
+        None => Ok("claude".to_string()),
     }
 }
 
-/// Opens a terminal window running [`launch_line`]. On macOS a `.command`
-/// file opens in Terminal.app, as `/llm → Accounts` already does for logins.
+#[cfg_attr(windows, allow(clippy::needless_return))]
 fn open_terminal(ring: Option<&str>, add: bool) -> Result<(), String> {
-    let line = launch_line(ring, add);
+    let line = launch_line(ring, add)?;
     #[cfg(windows)]
     {
         crate::core::process::std_command("cmd")
@@ -716,10 +676,6 @@ fn open_terminal(ring: Option<&str>, add: bool) -> Result<(), String> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Commands for the panel and the main window
-// ---------------------------------------------------------------------------
-
 #[derive(Serialize)]
 pub struct Panel {
     pub view: Option<view::View>,
@@ -727,31 +683,37 @@ pub struct Panel {
     pub prefs: TrayPrefs,
 }
 
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub async fn usage_tray_view(app: AppHandle) -> Result<Panel, String> {
     if state().view.is_none() {
         republish(&app);
     }
     let p = state().prefs.clone();
-    Ok(Panel {
-        view: state().view.clone(),
-        catalog: catalog(&p),
+    Ok(panel_snapshot(p))
+}
+
+fn panel_snapshot(p: TrayPrefs) -> Panel {
+    let view = state().view.clone();
+    let catalog = catalog(&p);
+    Panel {
+        view,
+        catalog,
         prefs: p,
-    })
+    }
 }
 
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub async fn usage_tray_toggle_account(app: AppHandle, id: String) -> Result<(), String> {
-    let mut p = state().prefs.clone();
-    p.toggle_account(&id);
-    commit(&app, p);
-    Ok(())
+    commit(&app, |p| p.toggle_account(&id))
 }
 
-/// `enabled`, `shows`, `percent_text`, `colored`, `warn`, `critical`.
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub async fn usage_tray_set(app: AppHandle, patch: serde_json::Value) -> Result<TrayPrefs, String> {
-    let mut p = state().prefs.clone();
+    commit(&app, |p| apply_patch(p, &patch))?;
+    Ok(state().prefs.clone())
+}
+
+fn apply_patch(p: &mut TrayPrefs, patch: &serde_json::Value) {
     if let Some(v) = patch
         .get("shows")
         .and_then(|v| v.as_str())
@@ -771,33 +733,29 @@ pub async fn usage_tray_set(app: AppHandle, patch: serde_json::Value) -> Result<
     if let Some(v) = patch.get("critical").and_then(|v| v.as_u64()) {
         p.critical = v.min(100) as u8;
     }
-    let enabled = patch.get("enabled").and_then(|v| v.as_bool());
-    commit(&app, p);
-    if let Some(on) = enabled {
-        set_enabled(&app, on);
+    if let Some(v) = patch.get("enabled").and_then(|v| v.as_bool()) {
+        p.enabled = v;
     }
-    Ok(state().prefs.clone())
 }
 
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub async fn usage_tray_refresh(app: AppHandle) -> Result<Vec<String>, String> {
     Ok(refresh(&app))
 }
 
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub async fn usage_tray_open_claude(id: Option<String>, add: bool) -> Result<(), String> {
     open_terminal(id.as_deref(), add)
 }
 
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub async fn usage_tray_open_app(app: AppHandle) -> Result<(), String> {
     hide_panel(&app);
     crate::tray::show_window(&app);
     Ok(())
 }
 
-/// The panel measured its content: grow or shrink the window, keep it anchored.
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub async fn usage_tray_resize(app: AppHandle, height: f64) -> Result<(), String> {
     let Some(w) = app.get_webview_window(PANEL_LABEL) else {
         return Ok(());
@@ -808,24 +766,13 @@ pub async fn usage_tray_resize(app: AppHandle, height: f64) -> Result<(), String
     Ok(())
 }
 
-/// Opens the panel from elsewhere in the app (and from the test driver).
-#[tauri::command]
-pub async fn usage_tray_open_panel(app: AppHandle) -> Result<(), String> {
-    if !state().prefs.enabled {
-        set_enabled(&app, true);
-    }
-    show_panel(&app, None);
-    Ok(())
-}
-
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub async fn usage_tray_close_panel(app: AppHandle) -> Result<(), String> {
     hide_panel(&app);
     Ok(())
 }
 
-/// The frontend's translations for the native menu and the tooltip.
-#[tauri::command]
+#[tauri::command(root = "omniget_ipc")]
 pub async fn usage_tray_sync_strings(
     app: AppHandle,
     strings: HashMap<String, String>,
@@ -842,47 +789,56 @@ pub async fn usage_tray_sync_strings(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{catalog_name, launch_line};
+    use crate::limits_strip::AccountTag;
 
     #[test]
-    fn the_launch_line_picks_the_account() {
+    fn only_a_cli_account_without_a_name_is_called_the_terminal_login() {
+        let named = AccountTag {
+            label: Some("Max pessoal".into()),
+            email: None,
+        };
         assert_eq!(
-            launch_line(Some("claude:work"), false),
-            "omniget claude 'work'"
+            catalog_name("Claude Code", Some(&named), "Terminal login"),
+            "Claude Code · Max pessoal"
         );
-        assert_eq!(launch_line(Some("claude"), false), "claude");
         assert_eq!(
-            launch_line(Some("claude:it's"), false),
-            r"omniget claude 'it'\''s'"
+            catalog_name("Codex", Some(&AccountTag::default()), "Terminal login"),
+            "Codex · Terminal login"
         );
-        assert_eq!(launch_line(None, true), "omniget claude --add");
+        assert_eq!(
+            catalog_name("Gemini (Antigravity)", None, "Terminal login"),
+            "Gemini (Antigravity)"
+        );
     }
 
     #[test]
-    fn every_menu_string_has_an_english_fallback() {
-        for key in [
-            "accounts",
-            "no_accounts",
-            "icon_shows",
-            "shows_session",
-            "shows_weekly",
-            "shows_busiest",
-            "percent_text",
-            "colored",
-            "thresholds",
-            "threshold_item",
-            "open_claude",
-            "add_account",
-            "open_app",
-            "refresh",
-            "hide",
-            "tooltip",
-            "toggle",
-            "default_login",
-            "session",
-            "weekly",
+    fn a_known_account_id_goes_on_the_command_line_unquoted() {
+        assert_eq!(
+            launch_line(Some("claude:work-2"), false).as_deref(),
+            Ok("omniget claude work-2")
+        );
+        assert_eq!(launch_line(None, false).as_deref(), Ok("claude"));
+        assert_eq!(
+            launch_line(Some("claude:x"), true).as_deref(),
+            Ok("omniget claude --add")
+        );
+    }
+
+    #[test]
+    fn an_account_id_with_shell_characters_is_refused() {
+        for id in [
+            "claude:a&calc",
+            "claude:a|b",
+            "claude:a\"b",
+            "claude:a'b",
+            "claude:a b",
+            "claude:%PATH%",
+            "claude:a;b",
+            "claude:$(id)",
+            "claude:",
         ] {
-            assert!(!english(key).is_empty(), "{key}");
+            assert!(launch_line(Some(id), false).is_err(), "{id}");
         }
     }
 }

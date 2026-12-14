@@ -283,5 +283,23 @@
   },
   "popup_manifest_gone": {
     "message": "Cette playlist venait d'une page depuis rechargée — rouvrez-la"
+  },
+  "context_menu_download": {
+    "message": "Télécharger avec OmniGet"
+  },
+  "context_menu_download_page": {
+    "message": "Télécharger cette page avec OmniGet"
+  },
+  "context_menu_download_selection": {
+    "message": "Télécharger les liens de la sélection avec OmniGet"
+  },
+  "popup_bridge_refused": {
+    "message": "OmniGet a refusé la demande. Vérifiez les réglages de l'extension dans OmniGet."
+  },
+  "popup_link_handler_failed": {
+    "message": "Le navigateur n'a pas pu ouvrir le lien d'OmniGet. Lancez OmniGet et réessayez."
+  },
+  "popup_sent_via_link": {
+    "message": "Envoyé par lien. Si rien ne s'ouvre, lancez OmniGet et réessayez."
   }
 }

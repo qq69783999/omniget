@@ -1,12 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "omniget",
-  "version": "0.10.1",
+  "version": "1.0.4",
   "identifier": "wtf.tonho.omniget",
   "build": {
-    "beforeDevCommand": "node scripts/mcp/build-worker.mjs --debug && pnpm dev",
+    "beforeDevCommand": "node browser-extension/sync.mjs && node scripts/mcp/build-worker.mjs --debug && pnpm dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "node scripts/mcp/build-worker.mjs && pnpm build",
+    "beforeBuildCommand": "node browser-extension/sync.mjs && node scripts/mcp/build-worker.mjs && pnpm build",
     "frontendDist": "../build"
   },
   "app": {
@@ -25,15 +25,21 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": [
+          "$APPDATA/canvas/**"
+        ]
+      }
     },
     "macOSPrivateApi": true
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDYyOTlEMzE0MUJDMkREMTkKUldRWjNjSWJGTk9aWWtnazV5aTdTNTZ4dk93TVh3cUpxSWlpclRXNjlwYXA1ZXdrdlZsYUxQYzkK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDVBMUREMkJDOERBOEJCOEEKUldTS3U2aU52TklkV2s5UW9LcXNyVEt3MnhLSVpwaWRjVnF0aU1yd29WeVdFSVlOMm5jRGxGMVkK",
       "endpoints": [
-        "https://github.com/tonhowtf/omniget/releases/latest/download/latest.json"
+        "https://getomniget.com/update/latest.json"
       ]
     },
     "deep-link": {
@@ -47,6 +53,11 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "OmniGet",
+    "copyright": "Copyright (C) OmniGet contributors. GPL-3.0",
+    "category": "Utility",
+    "shortDescription": "Download videos and courses and run coding agents on a canvas",
+    "homepage": "https://getomniget.com",
     "createUpdaterArtifacts": true,
     "resources": {
       "../browser-extension/chrome/": "browser-extension/chrome/",
@@ -65,14 +76,34 @@
     },
     "linux": {
       "deb": {
-        "desktopTemplate": "./desktop.template"
+        "desktopTemplate": "./desktop.template",
+        "depends": ["xdg-utils"],
+        "files": {
+          "/usr/share/polkit-1/actions/wtf.tonho.omniget.washmybelly.policy": "linux/wtf.tonho.omniget.washmybelly.policy"
+        }
       },
       "rpm": {
-        "desktopTemplate": "./desktop.template"
+        "desktopTemplate": "./desktop.template",
+        "depends": ["xdg-utils"],
+        "files": {
+          "/usr/share/polkit-1/actions/wtf.tonho.omniget.washmybelly.policy": "linux/wtf.tonho.omniget.washmybelly.policy"
+        }
       }
     },
     "externalBin": [
-      "binaries/omniget-worker"
+      "binaries/omniget-worker",
+      "binaries/omniget-elevate",
+      "binaries/omniget-hook"
+    ],
+    "fileAssociations": [
+      {
+        "ext": [
+          "torrent"
+        ],
+        "name": "BitTorrent File",
+        "mimeType": "application/x-bittorrent",
+        "role": "Viewer"
+      }
     ]
   }
 }

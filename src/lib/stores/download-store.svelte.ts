@@ -1,3 +1,5 @@
+import { onFrameOrAfter } from "../frame-or-timeout";
+
 export type DownloadStatus = "queued" | "downloading" | "paused" | "complete" | "error" | "seeding";
 
 export type QueueKind =
@@ -11,7 +13,6 @@ export type QueueKind =
 type BaseItem = {
   id: number;
   name: string;
-  /** `null` = total unknown: show bytes and an indeterminate bar, never a number. */
   percent: number | null;
   status: DownloadStatus;
   error?: string;
@@ -20,7 +21,6 @@ type BaseItem = {
   queueKind?: QueueKind;
 };
 
-/** Stream (formato) que o yt-dlp está baixando; vem de `%(info.*)s` no template de progresso. */
 export type StreamInfo = {
   format_id: string;
   height?: number;
@@ -33,7 +33,6 @@ export type StreamInfo = {
   format_note?: string;
 };
 
-/** Último comando yt-dlp rodado para o item, já redigido no backend. */
 export type CommandRecord = {
   program: string;
   args: string[];
@@ -46,9 +45,16 @@ export type CommandRecord = {
   overridden: boolean;
 };
 
+export type SegmentProgress = {
+  begin: number;
+  downloaded: number;
+  end: number;
+};
+
 export type GenericDownloadItem = BaseItem & {
   kind: "generic";
   platform: string;
+  url?: string;
   speed: number;
   downloadedBytes: number;
   totalBytes: number | null;
@@ -64,17 +70,21 @@ export type GenericDownloadItem = BaseItem & {
   stream?: StreamInfo | null;
   streamsDone?: StreamInfo[];
   plannedFormats?: string[] | null;
+  peers?: number | null;
   fragmentIndex?: number | null;
   fragmentCount?: number | null;
   startedAtMs?: number | null;
   command?: CommandRecord | null;
+  segments?: SegmentProgress[] | null;
 };
 
-export type GenericProgressExtra = {
+type GenericProgressExtra = {
   stream?: StreamInfo | null;
   fragmentIndex?: number | null;
   fragmentCount?: number | null;
   plannedFormats?: string[] | null;
+  peers?: number | null;
+  segments?: SegmentProgress[] | null;
 };
 
 export type DownloadItem = GenericDownloadItem;
@@ -103,6 +113,13 @@ function isPending(item: DownloadItem): boolean {
 }
 
 function updateAggregateBatch() {
+  if (downloads.size === 0) {
+    if (aggregateBatch.size > 0) aggregateBatch = new Map();
+    if (acknowledgedFailures.size > 0) acknowledgedFailures = new Set();
+    batchWasPending = false;
+    batchCancelled = false;
+    return;
+  }
   const pending = [...downloads.values()].some(isPending);
   let next = new Map(aggregateBatch);
   if (pending && !batchWasPending) {
@@ -187,15 +204,17 @@ export function getAggregateSpeedHistory(): SpeedPoint[] {
   return aggregateSpeedHistory;
 }
 
+const FLUSH_MAX_WAIT_MS = 250;
+
 function scheduleFlush() {
-  updateAggregateBatch();
   if (flushScheduled) return;
   flushScheduled = true;
-  requestAnimationFrame(() => {
+  onFrameOrAfter(() => {
     flushScheduled = false;
+    updateAggregateBatch();
     sampleAggregateSpeed(Date.now());
     downloads = new Map(downloads);
-  });
+  }, FLUSH_MAX_WAIT_MS);
 }
 
 function flushNow() {
@@ -209,7 +228,7 @@ export function getDownloads(): Map<number, DownloadItem> {
   return downloads;
 }
 
-export type DownloadCounts = {
+type DownloadCounts = {
   active: number;
   queued: number;
   badge: number;
@@ -232,7 +251,7 @@ export function getCounts(): DownloadCounts {
   return { active, queued, badge: active + queued, paused, finished };
 }
 
-export type DownloadAggregate = {
+type DownloadAggregate = {
   batchId: number;
   outcome: "idle" | "working" | "complete" | "stopped";
   activeCount: number;
@@ -299,10 +318,6 @@ export function getAggregate(): DownloadAggregate {
   }
 
   const totalBytes = allTotalsKnown && knownTotal > 0 ? knownTotal : null;
-  // Some engines (notably segmented yt-dlp downloads) know logical progress
-  // before they know the final combined byte total. The item card already uses
-  // that reported percentage, so the global bar must use it as its fallback
-  // instead of switching to an unrelated indeterminate animation.
   const percent = totalBytes !== null
     ? Math.min(100, downloadedBytes / totalBytes * 100)
     : allPercentsKnown ? reportedPercentTotal / aggregateBatch.size : null;
@@ -320,24 +335,10 @@ export function getAggregate(): DownloadAggregate {
   };
 }
 
-export function clearFinished() {
-  let changed = false;
-  for (const [id, item] of downloads) {
-    if (item.status === "complete") {
-      downloads.delete(id);
-      clearSpeedHistory(id);
-      changed = true;
-    }
-  }
-  if (changed) {
-    flushNow();
-  }
-}
-
 export function getFinishedCount(): number {
   let n = 0;
   for (const item of downloads.values()) {
-    if (item.status === "complete") n++;
+    if (item.status === "complete" || item.status === "error") n++;
   }
   return n;
 }
@@ -370,9 +371,9 @@ type QueueItemInfo = {
   fragment_count?: number | null;
   started_at_ms?: number | null;
   command?: CommandRecord | null;
+  segments?: SegmentProgress[] | null;
 };
 
-/** Backend percent, or `null` when the engine does not know the total. */
 export function knownPercent(value: number | null | undefined): number | null {
   return value != null && Number.isFinite(value) ? Math.min(100, Math.max(0, value)) : null;
 }
@@ -408,6 +409,10 @@ export function syncQueueState(items: QueueItemInfo[]) {
       downloads.delete(id);
       clearSpeedHistory(id);
       suppressedGenericIds.add(id);
+      if (suppressedGenericIds.size > 500) {
+        const oldest = suppressedGenericIds.values().next().value;
+        if (oldest !== undefined) suppressedGenericIds.delete(oldest);
+      }
     }
   }
 
@@ -423,11 +428,14 @@ export function syncQueueState(items: QueueItemInfo[]) {
 
     const effectiveSpeed = (dlStatus === "downloading" || dlStatus === "seeding") ? speed : 0;
 
+    // WHY: Updating an existing Map key keeps its old position after a queue reorder.
+    if (dlStatus === "queued") downloads.delete(qi.id);
     downloads.set(qi.id, {
       kind: "generic",
       id: qi.id,
       name: qi.title,
       platform: qi.platform,
+      url: qi.url,
       percent: knownPercent(qi.percent),
       speed: effectiveSpeed,
       downloadedBytes: qi.downloaded_bytes,
@@ -453,6 +461,7 @@ export function syncQueueState(items: QueueItemInfo[]) {
       fragmentCount: qi.fragment_count ?? null,
       startedAtMs: qi.started_at_ms ?? null,
       command: qi.command ?? null,
+      segments: qi.segments ?? (existing?.kind === "generic" ? existing.segments : null) ?? null,
     });
 
     if (dlStatus === "downloading" || dlStatus === "seeding") {
@@ -462,37 +471,6 @@ export function syncQueueState(items: QueueItemInfo[]) {
     }
   }
 
-  flushNow();
-}
-
-export function removeDownload(id: number) {
-  const item = downloads.get(id);
-  if (item) {
-    downloads.delete(id);
-    clearSpeedHistory(id);
-    if (item.kind === "generic") {
-      suppressedGenericIds.add(id);
-    }
-    flushNow();
-  }
-}
-
-export function markGenericComplete(id: number, success: boolean, error?: string, filePath?: string, fileCount?: number, totalBytes?: number | null) {
-  const item = downloads.get(id);
-  if (!item || item.kind !== "generic") return;
-
-  downloads.set(id, {
-    ...item,
-    percent: success ? 100 : item.percent,
-    status: (success ? "complete" : "error") as DownloadStatus,
-    error,
-    filePath,
-    fileCount,
-    totalBytes: totalBytes ?? item.totalBytes,
-    speed: 0,
-    lastUpdateAt: Date.now(),
-  });
-  clearSpeedHistory(id);
   flushNow();
 }
 
@@ -518,16 +496,12 @@ export function upsertGenericProgress(
     speed = existing.speed * (1 - SPEED_SMOOTHING) + speedBytesPerSec * SPEED_SMOOTHING;
   }
 
-  // Preserve non-downloading statuses (paused, seeding, complete, error)
-  // to avoid race conditions with queue-state-update events
   const keepStatus = existing?.kind === "generic"
     && (existing.status === "paused" || existing.status === "seeding" || existing.status === "complete" || existing.status === "error");
   const resolvedStatus: DownloadStatus = keepStatus ? existing!.status : "downloading";
 
   const effectiveSpeed = resolvedStatus === "downloading" ? speed : 0;
 
-  // Evento de progresso é um patch por cima do item, não uma substituição:
-  // thumbnail, tipo, comando e afins só chegam pelo `queue-state-update`.
   const nextStream = extra?.stream ?? prev?.stream ?? null;
   let streamsDone = prev?.streamsDone ?? [];
   if (nextStream && prev?.stream && prev.stream.format_id !== nextStream.format_id) {
@@ -557,6 +531,8 @@ export function upsertGenericProgress(
     fragmentIndex: extra?.fragmentIndex ?? prev?.fragmentIndex ?? null,
     fragmentCount: extra?.fragmentCount ?? prev?.fragmentCount ?? null,
     plannedFormats: extra?.plannedFormats ?? prev?.plannedFormats ?? null,
+    peers: extra?.peers ?? prev?.peers ?? null,
+    segments: extra?.segments ?? prev?.segments ?? null,
   });
 
   if (resolvedStatus === "downloading") {

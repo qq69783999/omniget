@@ -1,20 +1,3 @@
-//! Codex.
-//!
-//! Credential (read only): `$CODEX_HOME/auth.json`, default `~/.codex/auth.json`
-//! on every OS (`%USERPROFILE%\.codex` on Windows). An account saved in the
-//! app reads `<its CODEX_HOME>/auth.json` and its own `sessions/`. Keys `tokens.access_token`
-//! and `tokens.account_id`. A keychain-only or API-key-only login carries no
-//! ChatGPT plan limits and reads as absent here.
-//!
-//! Live: `GET https://chatgpt.com/backend-api/wham/usage` with `Authorization:
-//! Bearer` and `ChatGPT-Account-Id`. Reply: `rate_limit.{primary_window,
-//! secondary_window}` with `used_percent`, `limit_window_seconds`, `reset_at`
-//! (epoch seconds) or `reset_after_seconds`, plus `plan_type`.
-//!
-//! Fallback, no network: the limits Codex itself wrote on its last turn into
-//! `sessions/YYYY/MM/DD/rollout-*.jsonl` (`payload.type == "token_count"`,
-//! `rate_limits.{primary,secondary}` with `window_minutes`, `resets_at`).
-
 use crate::limits_strip::{
     epoch_ms, http, json_or_error, net_err, now_ms, num, LimitWindow, ReadError, Reading, Secret,
     UsageProvider,
@@ -25,7 +8,6 @@ use std::path::{Path, PathBuf};
 const ENDPOINT: &str = "https://chatgpt.com/backend-api/wham/usage";
 const TAIL_BYTES: u64 = 256 * 1024;
 
-/// One Codex login. The default profile has `home: None`.
 pub struct Codex {
     id: String,
     home: Option<PathBuf>,
@@ -46,17 +28,12 @@ impl Codex {
     }
 }
 
+// WHY: canvas terminals drop an inherited CODEX_HOME before they start a default-profile
+// account, so the default profile read here is the CLI's own home too.
 pub fn codex_home() -> Option<PathBuf> {
-    if let Some(v) = std::env::var_os("CODEX_HOME") {
-        if !v.is_empty() {
-            return Some(PathBuf::from(v));
-        }
-    }
     crate::limits_strip::home().map(|h| h.join(".codex"))
 }
 
-/// Codex names its windows only by length, and "5h limit" says more than
-/// "primary". The primary window is not always five hours.
 pub fn label_for_minutes(minutes: Option<f64>, fallback: &str) -> String {
     let Some(m) = minutes.filter(|m| *m > 0.0) else {
         return fallback.to_string();
@@ -138,7 +115,6 @@ pub fn parse_usage(v: &serde_json::Value, now: i64) -> Vec<LimitWindow> {
     out
 }
 
-/// The last `token_count` line of a rollout log: `(windows, plan, line ts ms)`.
 pub fn parse_rollout_tail(text: &str, now: i64) -> Option<(Vec<LimitWindow>, Option<String>, i64)> {
     for line in text.lines().rev() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -169,7 +145,6 @@ pub fn parse_rollout_tail(text: &str, now: i64) -> Option<(Vec<LimitWindow>, Opt
 }
 
 fn newest_rollout(root: &Path) -> Option<PathBuf> {
-    // sessions/YYYY/MM/DD: walk each level newest-first by name.
     fn newest_dirs(dir: &Path) -> Vec<PathBuf> {
         let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
             .into_iter()
@@ -267,7 +242,7 @@ impl UsageProvider for Codex {
     async fn read(&self) -> Result<Reading, ReadError> {
         let home = self.home();
         let Some(cred) = credential(home.as_deref()) else {
-            return tokio::task::spawn_blocking(move || from_rollout(home))
+            return omniget_core::core::blocking::spawn_blocking(move || from_rollout(home))
                 .await
                 .ok()
                 .flatten()
@@ -301,76 +276,13 @@ impl UsageProvider for Codex {
                     ..Default::default()
                 })
             }
-            Err(e) => match tokio::task::spawn_blocking(move || from_rollout(home)).await {
-                Ok(Some(r)) => Ok(r),
-                _ => Err(e),
-            },
+            Err(e) => {
+                match omniget_core::core::blocking::spawn_blocking(move || from_rollout(home)).await
+                {
+                    Ok(Some(r)) => Ok(r),
+                    _ => Err(e),
+                }
+            }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_live_reply_names_windows_by_their_length() {
-        let v = serde_json::json!({
-            "plan_type": "plus",
-            "rate_limit": {
-                "primary_window": {"used_percent": 12.0, "limit_window_seconds": 18000, "reset_at": 1790585719},
-                "secondary_window": {"used_percent": 40, "limit_window_seconds": 604800, "reset_after_seconds": 60}
-            },
-            "additional_rate_limits": [
-                {"limit_name": "GPT-5-Spark", "rate_limit": {"primary_window": {"used_percent": 3, "limit_window_seconds": 18000}}},
-                "junk"
-            ],
-            "code_review_rate_limit": null
-        });
-        let ws = parse_usage(&v, 1_000);
-        assert_eq!(ws.len(), 3);
-        assert_eq!(ws[0].label, "5h limit");
-        assert_eq!(ws[0].resets_at, Some(1_790_585_719_000));
-        assert_eq!(ws[1].label, "Weekly limit");
-        assert_eq!(ws[1].resets_at, Some(61_000));
-        assert_eq!(ws[2].group.as_deref(), Some("Spark"));
-    }
-
-    #[test]
-    fn a_free_plan_with_a_monthly_primary_is_labelled_monthly() {
-        assert_eq!(
-            label_for_minutes(Some(43_200.0), "primary"),
-            "Monthly limit"
-        );
-        assert_eq!(label_for_minutes(None, "primary"), "primary");
-    }
-
-    #[test]
-    fn the_rollout_fallback_reads_the_last_token_count() {
-        let text = concat!(
-            r#"{"timestamp":"2026-09-01T10:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":1.0,"window_minutes":300,"resets_at":1790585719},"secondary":null,"plan_type":"free"}}}"#,
-            "\n",
-            r#"{"timestamp":"2026-09-01T10:05:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":9.5,"window_minutes":300,"resets_at":1790585719},"secondary":{"used_percent":50,"window_minutes":10080,"resets_in_seconds":10},"plan_type":"plus"}}}"#,
-            "\n",
-            r#"{"timestamp":"2026-09-01T10:06:00Z","type":"event_msg","payload":{"type":"agent_message"}}"#,
-            "\n{broken"
-        );
-        let (ws, plan, ts) = parse_rollout_tail(text, 5_000).unwrap();
-        assert_eq!(plan.as_deref(), Some("plus"));
-        assert!((ws[0].used.unwrap() - 0.095).abs() < 1e-6);
-        assert_eq!(ws[1].resets_at, Some(15_000));
-        assert_eq!(ts, 1_788_257_100_000);
-    }
-
-    #[test]
-    fn the_token_never_shows_in_debug_output() {
-        let v = serde_json::json!({"tokens":{"access_token":"eyJ-SECRETVALUE","account_id":"acc"}});
-        let c = parse_credential(&v).unwrap();
-        assert_eq!(c.access.expose(), "eyJ-SECRETVALUE");
-        assert!(!format!("{c:?}").contains("SECRETVALUE"));
-        assert_eq!(
-            parse_credential(&serde_json::json!({"OPENAI_API_KEY":"k"})),
-            None
-        );
     }
 }

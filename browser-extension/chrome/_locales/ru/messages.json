@@ -283,5 +283,23 @@
   },
   "popup_manifest_gone": {
     "message": "Плейлист был найден на странице, которая перезагрузилась — откройте её снова"
+  },
+  "context_menu_download": {
+    "message": "Скачать через OmniGet"
+  },
+  "context_menu_download_page": {
+    "message": "Скачать эту страницу через OmniGet"
+  },
+  "context_menu_download_selection": {
+    "message": "Скачать ссылки из выделения через OmniGet"
+  },
+  "popup_bridge_refused": {
+    "message": "OmniGet отклонил запрос. Проверьте настройки расширения в OmniGet."
+  },
+  "popup_link_handler_failed": {
+    "message": "Браузер не смог открыть ссылку OmniGet. Запустите OmniGet и повторите попытку."
+  },
+  "popup_sent_via_link": {
+    "message": "Отправлено по ссылке. Если ничего не открылось, запустите OmniGet и повторите попытку."
   }
 }
